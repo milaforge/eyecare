@@ -1,0 +1,7 @@
+{
+  "uuid": "eyecare@milaforge.github.com",
+  "name": "EyeCare",
+  "description": "Show EyeCare in the panel and dim all displays during eye breaks.",
+  "shell-version": ["50"],
+  "url": "https://github.com/milaforge/eyecare"
+}

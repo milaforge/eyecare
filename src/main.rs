@@ -12,8 +12,9 @@ fn main() -> ExitCode {
     let result = match args.as_slice() {
         [] => settings(),
         [arg] if arg == "--run" => run(),
-        [arg] if arg == "--test" => remind(),
-        _ => Err("Usage: eyecare [--run | --test]".into()),
+        [arg] if arg == "--test" => notify(20),
+        [arg] if arg == "--test-overlay" => preview(),
+        _ => Err("Usage: eyecare [--run | --test | --test-overlay]".into()),
     };
     if let Err(error) = result {
         eprintln!("EyeCare: {error}");
@@ -28,54 +29,63 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn config_path() -> Result<PathBuf> {
+fn config_home() -> Result<PathBuf> {
     let base = match env::var_os("XDG_CONFIG_HOME").map(PathBuf::from) {
         Some(path) if path.is_absolute() => path,
         _ => PathBuf::from(env::var_os("HOME").ok_or("HOME is unset")?).join(".config"),
     };
-    Ok(base.join("eyecare/interval"))
+    Ok(base)
 }
 
-fn minutes(text: &str) -> Result<u64> {
-    match text.trim().parse() {
-        Ok(n @ 1..=120) => Ok(n),
-        _ => Err("Choose an interval between 1 and 120 minutes.".into()),
+#[derive(Clone, Copy)]
+struct Schedule {
+    minutes: u64,
+    seconds: u64,
+}
+
+const DEFAULT: Schedule = Schedule {
+    minutes: 20,
+    seconds: 20,
+};
+
+fn parse(text: &str) -> Result<Schedule> {
+    let mut fields = text.split_whitespace();
+    let minutes = fields.next().ok_or("Missing interval")?.parse()?;
+    // Older versions saved just the interval.
+    let seconds = fields
+        .next()
+        .map(str::parse)
+        .transpose()?
+        .unwrap_or(DEFAULT.seconds);
+    if !(1..=120).contains(&minutes) || !(5..=60).contains(&seconds) || fields.next().is_some() {
+        return Err("Expected 1–120 minutes and 5–60 seconds.".into());
     }
+    Ok(Schedule { minutes, seconds })
 }
 
-fn load(path: &Path) -> Result<u64> {
+fn load(path: &Path) -> Result<Schedule> {
     match fs::read_to_string(path) {
-        Ok(text) => match minutes(&text) {
+        Ok(text) => match parse(&text) {
             Ok(n) => Ok(n),
             Err(_) => {
                 eprintln!("Invalid interval in {}; using 20 minutes", path.display());
-                Ok(20)
+                Ok(DEFAULT)
             }
         },
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(20),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(DEFAULT),
         Err(e) => Err(format!("Cannot read {}: {e}", path.display()).into()),
     }
 }
 
 fn settings() -> Result<()> {
-    let path = config_path()?;
-    let dialog = Command::new("zenity")
-        .args([
-            "--scale",
-            "--title=EyeCare",
-            "--text=Minutes between eye breaks\nSaving starts a new interval.",
-            "--width=400",
-            "--min-value=1",
-            "--max-value=120",
-            "--step=1",
-            "--ok-label=Save",
-        ])
-        .arg(format!("--value={}", load(&path)?))
+    let home = config_home()?;
+    let path = home.join("eyecare/interval");
+    let schedule = load(&path)?;
+    let dialog = Command::new("gjs")
+        .args(["-c", include_str!("settings.js")])
+        .arg(schedule.minutes.to_string())
+        .arg(schedule.seconds.to_string())
         .output()?;
-    if dialog.status.code() == Some(1) {
-        std::io::stderr().write_all(&dialog.stderr)?;
-        return Ok(());
-    }
     if !dialog.status.success() {
         return Err(format!(
             "Settings dialog failed: {}",
@@ -83,13 +93,19 @@ fn settings() -> Result<()> {
         )
         .into());
     }
-    let interval = minutes(std::str::from_utf8(&dialog.stdout)?)?;
+    if dialog.stdout.is_empty() {
+        return Ok(());
+    }
+    let schedule = parse(std::str::from_utf8(&dialog.stdout)?)?;
     fs::create_dir_all(path.parent().unwrap())?;
     let temp = path.with_extension(std::process::id().to_string());
     let mut file = fs::File::create_new(&temp)?;
-    writeln!(file, "{interval}")?;
+    writeln!(file, "{} {}", schedule.minutes, schedule.seconds)?;
     fs::rename(temp, path)?;
 
+    if !home.join("systemd/user/eyecare.service").is_file() {
+        return Ok(());
+    }
     let status = Command::new("systemctl")
         .args(["--user", "restart", "eyecare.service"])
         .status()?;
@@ -102,7 +118,43 @@ fn settings() -> Result<()> {
     Ok(())
 }
 
-fn remind() -> Result<()> {
+fn overlay(seconds: u64) -> bool {
+    Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--timeout",
+            "3",
+            "--dest",
+            "org.gnome.Shell",
+            "--object-path",
+            "/io/github/milaforge/EyeCare",
+            "--method",
+            "io.github.milaforge.EyeCare.ShowBreak",
+        ])
+        .arg(seconds.to_string())
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+fn preview() -> Result<()> {
+    let seconds = load(&config_home()?.join("eyecare/interval"))?.seconds;
+    if overlay(seconds) {
+        return Ok(());
+    }
+    eprintln!("EyeCare extension unavailable; previewing with GTK windows.");
+    let status = Command::new("timeout")
+        .arg(format!("{}s", seconds + 5))
+        .args(["gjs", "-c", include_str!("preview.js")])
+        .arg(seconds.to_string())
+        .status()?;
+    if !status.success() {
+        return Err(format!("Preview failed: {status}").into());
+    }
+    Ok(())
+}
+
+fn notify(seconds: u64) -> Result<()> {
     let status = Command::new("timeout")
         .args([
             "10s",
@@ -111,8 +163,10 @@ fn remind() -> Result<()> {
             "--icon=alarm-symbolic",
             "--transient",
             "Time for an eye break",
-            "Look at something at least 6 metres away for 20 seconds.",
         ])
+        .arg(format!(
+            "Look at something at least 6 metres away for {seconds} seconds."
+        ))
         .status()?;
     if !status.success() {
         return Err(format!("Notification failed: {status}").into());
@@ -121,13 +175,17 @@ fn remind() -> Result<()> {
 }
 
 fn run() -> Result<()> {
-    let interval = Duration::from_secs(load(&config_path()?)? * 60);
+    let schedule = load(&config_home()?.join("eyecare/interval"))?;
+    let interval = Duration::from_secs(schedule.minutes * 60);
     let mut next = Instant::now() + interval;
     loop {
         thread::sleep(next.saturating_duration_since(Instant::now()));
         // Schedule from this wake, not from completion of the notification.
         next = Instant::now() + interval;
-        if let Err(error) = remind() {
+        if overlay(schedule.seconds) {
+            continue;
+        }
+        if let Err(error) = notify(schedule.seconds) {
             eprintln!("{error}");
         }
     }
