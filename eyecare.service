@@ -1,0 +1,12 @@
+[Unit]
+Description=EyeCare break reminders
+PartOf=graphical-session.target
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/eyecare --run
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=graphical-session.target
