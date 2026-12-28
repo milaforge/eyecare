@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Output};
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
@@ -118,7 +118,8 @@ fn settings() -> Result<()> {
     Ok(())
 }
 
-fn overlay(seconds: u64) -> bool {
+fn shell_call(method: &str, args: &[String]) -> std::io::Result<Output> {
+    let method = format!("io.github.milaforge.EyeCare.{method}");
     Command::new("gdbus")
         .args([
             "call",
@@ -130,11 +131,40 @@ fn overlay(seconds: u64) -> bool {
             "--object-path",
             "/io/github/milaforge/EyeCare",
             "--method",
-            "io.github.milaforge.EyeCare.ShowBreak",
+            &method,
         ])
-        .arg(seconds.to_string())
+        .args(args)
         .output()
-        .is_ok_and(|output| output.status.success())
+}
+
+fn overlay(seconds: u64) -> bool {
+    shell_call("ShowBreak", &[seconds.to_string()]).is_ok_and(|output| output.status.success())
+}
+
+fn parse_remaining(reply: &str) -> Option<Duration> {
+    let micros = reply
+        .trim()
+        .strip_prefix("(uint64 ")?
+        .strip_suffix(",)")?
+        .parse()
+        .ok()?;
+    Some(Duration::from_micros(micros))
+}
+
+fn schedule_overlay(schedule: Schedule) -> Option<Duration> {
+    let output = shell_call(
+        "ScheduleBreak",
+        &[
+            schedule.seconds.to_string(),
+            schedule.minutes.to_string(),
+            std::process::id().to_string(),
+        ],
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_remaining(std::str::from_utf8(&output.stdout).ok()?)
 }
 
 fn preview() -> Result<()> {
@@ -177,16 +207,50 @@ fn notify(seconds: u64) -> Result<()> {
 fn run() -> Result<()> {
     let schedule = load(&config_home()?.join("eyecare/interval"))?;
     let interval = Duration::from_secs(schedule.minutes * 60);
-    let mut next = Instant::now() + interval;
+    let mut next_banner = Instant::now() + interval;
+    let mut using_overlay = false;
     loop {
-        thread::sleep(next.saturating_duration_since(Instant::now()));
-        // Schedule from this wake, not from completion of the notification.
-        next = Instant::now() + interval;
-        if overlay(schedule.seconds) {
+        if let Some(left) = schedule_overlay(schedule) {
+            using_overlay = true;
+            // If the clock stopped just before the deadline, don't poll
+            // indefinitely at whatever tiny interval was left.
+            thread::sleep(left.max(Duration::from_secs(2)));
             continue;
         }
-        if let Err(error) = notify(schedule.seconds) {
-            eprintln!("{error}");
+
+        // No compatible extension: keep the original monotonic banner timer.
+        // Don't count unobserved time against an existing activity deadline.
+        if using_overlay {
+            using_overlay = false;
+            next_banner = Instant::now() + interval;
         }
+        let now = Instant::now();
+        if now >= next_banner {
+            next_banner = now + interval;
+            if let Err(error) = notify(schedule.seconds) {
+                eprintln!("{error}");
+            }
+        }
+        // The daemon may start before Shell has loaded its extensions.
+        thread::sleep(
+            next_banner
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(15)),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_gdbus_countdown_reply() {
+        assert_eq!(
+            parse_remaining("(uint64 123456,)\n"),
+            Some(Duration::from_micros(123456))
+        );
+        assert_eq!(parse_remaining("(uint64 0,)"), Some(Duration::ZERO));
+        assert!(parse_remaining("()").is_none());
     }
 }

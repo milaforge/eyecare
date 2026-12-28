@@ -34,7 +34,8 @@ the new Shell code. Run the same script after updating the source.
 The extension targets GNOME Shell 50. If the eye icon is missing, check
 the Extensions app; the installer respects explicit disablement.
 
-Open the top-bar eye menu to take a break now or open **EyeCare Settings**.
+Open the top-bar eye menu to see the live countdown, take a break now, or open
+**EyeCare Settings**.
 You can also search **EyeCare** in Activities. Choose an interval (1–120
 minutes) and break length (5–60 seconds). Save restarts the installed timer;
 Cancel and manual previews leave its schedule alone. Settings live in
@@ -42,9 +43,14 @@ Cancel and manual previews leave its schedule alone. Settings live in
 
 ## Timing and troubleshooting
 
-- The first reminder comes one full interval after graphical login or restart.
-  Linux's monotonic clock ignores wall-clock adjustments and pauses during
-  suspend. Time spent idle or locked while awake still counts.
+- With the extension running, only active, unlocked time counts toward the
+  interval. After 1 minute without input, or as soon as the session locks,
+  the countdown pauses. It resumes with the remaining time when you return
+  to the unlocked desktop. EyeCare reads GNOME's idle timer, not your inputs.
+- Fullscreen playback does not separately pause EyeCare: GNOME knows when
+  a window is fullscreen, but not whether it is playing video.
+- Without the extension, fallback banners use elapsed awake time (including
+  idle and locked time). The monotonic clock ignores wall-clock adjustments.
 - GNOME controls fallback banner visibility. Do Not Disturb, lock screen
   settings or disabled notifications can hide reminders. They aren't replayed.
 - The timer continues after delivery failures. systemd restarts it if it crashes.
